@@ -9,10 +9,20 @@
 """
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
+
+_CAPTION_RE = re.compile(
+    r"^\s*(?:图\s*\d+|图\s*[一二三四五六七八九十]+|Fig(?:ure)?\.?\s*\d+)",
+    re.IGNORECASE,
+)
+
+
+def is_figure_caption(text: str) -> bool:
+    return bool(_CAPTION_RE.match(text)) and len(text) <= 120
 
 
 @dataclass

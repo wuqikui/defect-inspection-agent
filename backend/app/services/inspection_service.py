@@ -14,104 +14,150 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
+import shutil
 import uuid
-from typing import Any, Dict, List, Set
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, List, Set
 
 from PIL import Image
 
 from app.config import settings
 from app.core.exceptions import (
+    AppException,
     ImageProcessError,
+    ModelCallError,
     NotFoundError,
     ValidationError,
 )
 from app.core.security import safe_join, validate_image
 from app.db.database import db, utcnow_iso
 from app.services.conflict_service import conflict_service
-from app.services.llm import get_text_llm
 from app.services.vector_store import vector_store
 from app.services.vision.annotator import save_annotated
 from app.services.vision.detector import defect_detector
 
-# 防止后台 asyncio 任务被垃圾回收（官方推荐做法：保存强引用集合）
-_BACKGROUND_TASKS: Set[asyncio.Task] = set()
-
 # 支持的图像格式 → PIL format 映射（解码验证用）
 _PIL_FORMATS = {"JPEG", "PNG", "BMP", "TIFF", "WEBP"}
+_NO_DEFECT_SUMMARY = "本次检测未检出缺陷，放行请按现场质检标准确认。"
+Image.MAX_IMAGE_PIXELS = settings.image_max_pixels or None
 
 
 class InspectionService:
     """检测任务创建 / 执行 / 查询 / 历史。"""
 
+    def __init__(self) -> None:
+        self._tasks: Set[asyncio.Task] = set()
+        self._uploading = 0
+        self._workers = asyncio.Semaphore(settings.inspection_workers)
+
+    @asynccontextmanager
+    async def admit_upload(self):
+        """在解析上传体之前限制每进程正在上传和已接收的任务数。"""
+        capacity = settings.inspection_workers + settings.inspection_pending_limit
+        if len(self._tasks) + self._uploading >= capacity:
+            raise AppException("检测任务已满，请稍后重试。", "inspection_busy", 503)
+        self._uploading += 1
+        try:
+            yield
+        finally:
+            self._uploading -= 1
+
+    async def submit(self, filename: str, source: BinaryIO) -> str:
+        job_id = await asyncio.to_thread(self.create_job, filename, source)
+        task = asyncio.create_task(self._run_with_slot(job_id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return job_id
+
+    async def _run_with_slot(self, job_id: str) -> None:
+        async with self._workers:
+            await self.run_job(job_id)
+
+    async def drain(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*self._tasks)
+
     # ------------------------------------------------------------------
     # 创建任务
     # ------------------------------------------------------------------
-    def create_job(self, filename: str, content: bytes) -> str:
+    def create_job(self, filename: str, source: BinaryIO) -> str:
         """
         校验并落盘待测图片，创建 processing 状态的检测任务。
 
         :return: job_id
         """
-        ext = validate_image(filename, content[:16], len(content))
-        image = self._decode_image(content)  # 解码失败会在此抛出
+        conflict_service.ensure_no_pending()
+        size = source.seek(0, 2)
+        source.seek(0)
+        ext = validate_image(filename, source.read(16), size)
+        source.seek(0)
+        with self._open_image(source) as image:
+            width, height = image.size
+        source.seek(0)
 
         job_id = uuid.uuid4().hex
         stored_image = f"{job_id}{ext}"
         img_path = safe_join(settings.result_dir, stored_image)
-        img_path.write_bytes(content)
-
-        db.execute(
-            """INSERT INTO inspection_jobs
-               (id, image_name, stored_image, width, height, status,
-                progress, stage, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                job_id,
-                filename,
-                stored_image,
-                image.size[0],
-                image.size[1],
-                "processing",
-                0,
-                "等待开始…",
-                utcnow_iso(),
-            ),
-        )
+        try:
+            with img_path.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+            db.execute(
+                """INSERT INTO inspection_jobs
+                   (id, image_name, stored_image, width, height, status,
+                    progress, stage, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id, filename, stored_image, width, height,
+                    "processing", 0, "等待开始…", utcnow_iso(),
+                ),
+            )
+        except Exception:
+            img_path.unlink(missing_ok=True)
+            raise
         return job_id
-
-    def start_job(self, job_id: str) -> None:
-        """以 asyncio 后台任务方式启动检测（不阻塞上传响应）。"""
-        task = asyncio.create_task(self.run_job(job_id))
-        _BACKGROUND_TASKS.add(task)
-        task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     # ------------------------------------------------------------------
     # 执行检测
     # ------------------------------------------------------------------
     async def run_job(self, job_id: str) -> None:
         """完整检测流水线（任何异常都会落为 failed 状态并写友好提示）。"""
-        job = self._get_job_row(job_id)
         try:
+            job = self._get_job_row(job_id)
             # 0) 门禁：必须有规则文档且无未解决冲突
             conflict_service.ensure_no_pending()
             if db.count_documents() == 0:
                 raise ValidationError("请先上传至少一份缺陷检测规则文档。")
 
-            image = self._load_job_image(job)
+            await self._inspect_job(job)
+        except Exception as exc:  # noqa: BLE001
+            message = exc.message if isinstance(exc, AppException) else f"检测失败：{exc}"
+            db.execute(
+                """UPDATE inspection_jobs
+                      SET status='failed', progress=100, stage='检测失败',
+                          error_message=?, completed_at=?
+                    WHERE id=?""",
+                (message, utcnow_iso(), job_id),
+            )
 
-            async def progress(percent: int, stage: str) -> None:
+    async def _inspect_job(self, job: Dict[str, Any]) -> None:
+        job_id = job["id"]
+        last_percent = 0
+
+        async def progress(percent: int, stage: str) -> None:
+            nonlocal last_percent
+            if percent > last_percent:
                 db.execute(
                     "UPDATE inspection_jobs SET progress=?, stage=? WHERE id=?",
-                    (int(percent), stage, job_id),
+                    (percent, stage, job_id),
                 )
+                last_percent = percent
 
-            # 1) 组装规则上下文
-            await progress(2, "检索规则知识库…")
-            rule_context, known_types = self._build_rule_context()
+        await progress(2, "检索规则知识库…")
+        rule_context, known_types, excluded_docs = await asyncio.to_thread(self._build_rule_context)
 
-            # 2) 滑窗检测（模型/CV + NMS + 分割）
+        with await asyncio.to_thread(self._load_job_image, job) as image:
             result = await defect_detector.detect(
                 image=image,
                 rule_context=rule_context,
@@ -120,15 +166,15 @@ class InspectionService:
             )
             defects = result["defects"]
 
-            # 3) 逐缺陷附加 RAG 规则依据
-            await progress(95, "匹配规则依据…")
+            await progress(99, "匹配规则依据与生成标注…")
+            evidences = await asyncio.to_thread(
+                self._collect_evidences,
+                list(dict.fromkeys(d["defect_type"] for d in defects)),
+                excluded_docs,
+            )
             for defect in defects:
-                defect["evidences"] = self._collect_evidences(
-                    defect["defect_type"]
-                )
-
-            # 4) 生成结论
-            summary = await self._compose_summary(defects, result["engine"])
+                defect["evidences"] = evidences.get(defect["defect_type"], [])
+            summary = self._compose_summary(defects, result["engine"])
 
             # 5) 绘制并保存标注图
             annotated_name = f"{job_id}_annotated.jpg"
@@ -150,26 +196,6 @@ class InspectionService:
                     "annotated_path": annotated_name,
                     "width": image.size[0],
                     "height": image.size[1],
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            from app.core.exceptions import AppException
-
-            message = (
-                exc.message
-                if isinstance(exc, AppException)
-                else f"检测失败：{exc}"
-            )
-            db.insert_job_result(
-                {
-                    "id": job_id,
-                    "status": "failed",
-                    "progress": 100,
-                    "stage": "检测失败",
-                    "has_defect": False,
-                    "summary": "",
-                    "defects": [],
-                    "error_message": message,
                 }
             )
 
@@ -200,7 +226,7 @@ class InspectionService:
                     "height": row["height"],
                     "has_defect": bool(row["has_defect"]),
                     "defect_count": len(defects),
-                    "summary": row["summary"],
+                    "summary": row["summary"] if row["has_defect"] else _NO_DEFECT_SUMMARY,
                     "created_at": row["created_at"],
                     "annotated_url": f"/api/inspection/results/{row['annotated_path']}"
                     if row["annotated_path"]
@@ -213,25 +239,26 @@ class InspectionService:
     # 内部工具
     # ------------------------------------------------------------------
     @staticmethod
-    def _decode_image(content: bytes) -> Image.Image:
-        """解码并验证上传图片（同时承担大图像素安全阀）。"""
-        Image.MAX_IMAGE_PIXELS = (
-            None if settings.image_max_pixels == 0 else settings.image_max_pixels
-        )
+    def _open_image(source: BinaryIO | Path) -> Image.Image:
+        """读取并检查图片头；真正的解码在取得检测名额后执行。"""
         try:
-            image = Image.open(io.BytesIO(content))
-            image.load()  # 强制解码，立即暴露损坏文件
+            image = Image.open(source)
         except Image.DecompressionBombError as exc:
-            raise ImageProcessError(
-                "图像像素总量超过安全上限，为避免内存溢出已拒绝处理，"
-                "请压缩后再上传或在服务端配置中调高 image_max_pixels。"
-            ) from exc
+            raise ImageProcessError("图像像素总量超过安全上限，请缩小后重新上传。") from exc
         except Exception as exc:  # noqa: BLE001
             raise ImageProcessError(f"图像无法解码，可能已损坏：{exc}") from exc
-        if image.format not in _PIL_FORMATS:
-            raise ValidationError(f"暂不支持的图像格式：{image.format}")
-        if min(image.size) < 16:
-            raise ValidationError("图像尺寸过小（短边至少 16 像素）。")
+        try:
+            if image.format not in _PIL_FORMATS:
+                raise ValidationError(f"暂不支持的图像格式：{image.format}")
+            if min(image.size) < 16:
+                raise ValidationError("图像尺寸过小（短边至少 16 像素）。")
+            limit = settings.image_max_pixels
+            if limit and image.width * image.height > limit:
+                raise ImageProcessError("图像像素总量超过安全上限，请缩小后重新上传。")
+        except AppException:
+            if isinstance(source, Path):
+                image.close()
+            raise
         return image
 
     @staticmethod
@@ -240,49 +267,42 @@ class InspectionService:
         path = safe_join(settings.result_dir, job["stored_image"])
         if not path.exists():
             raise NotFoundError("待测图片文件已丢失。")
-        Image.MAX_IMAGE_PIXELS = (
-            None if settings.image_max_pixels == 0 else settings.image_max_pixels
-        )
-        return Image.open(path)
+        image = InspectionService._open_image(path)
+        try:
+            image.load()
+        except Exception as exc:
+            image.close()
+            raise ImageProcessError("图像无法完整解码，可能已损坏。") from exc
+        return image
 
     @staticmethod
-    def _build_rule_context() -> tuple:
-        """
-        汇总当前生效规则：
-        * 主体：rules 表中所有 active 规则（冲突裁决后的无矛盾规则集）；
-        * 补充：对每条缺陷类型做一次 RAG 检索，丰富细则表述。
-
-        优化点：
-        1. 跨 dtype 去重改用文本前缀比较——原整文本比较对 RAG chunk
-           与结构化规则几乎不命中，导致同一文档同一段落切片被多个
-           缺陷类型关键词重复检索、堆叠进上下文，稀释了 VLM 可见
-           的规则覆盖面；
-        2. 上下文组装按预算分配——结构化规则为主体必保留，RAG 补充
-           按剩余预算顺序填入，避免规则多时硬截断掉关键判定阈值。
-
-        :return: (送给视觉模型的规则文本, 缺陷类型列表)
-        """
-        rules = db.query_all(
-            "SELECT defect_type, content FROM rules WHERE status='active'"
-        )
+    def _build_rule_context() -> tuple[str, List[str], List[str]]:
+        """返回规则文本、缺陷类型及排除的原文文档。结构化规则优先占用上下文预算。"""
+        stored = db.query_all("SELECT doc_id, defect_type, content, status FROM rules")
+        rules = [row for row in stored if row["status"] == "active"]
+        # 一个原文切片可能混有多个规则，无法安全删去其中已被裁决淘汰的句子。
+        excluded_docs = sorted({row["doc_id"] for row in stored if row["status"] == "superseded"})
         if not rules:
             # 没有结构化规则时（LLM 抽取为空）退化为纯 RAG 片段
-            chunks = vector_store.query("工业产品表面缺陷 判定标准 气孔 划痕", top_k=6)
+            chunks = InspectionService._retrieve(
+                ["工业产品表面缺陷 判定标准 气孔 划痕"], 6, excluded_docs
+            )[0]
             context = "\n".join(
                 f"- [{c.metadata.get('doc_name', '')}] {c.text}" for c in chunks
             )
-            return context or "（未检索到明确规则，请按通用工业表面缺陷经验判断）", []
+            return context or "（未检索到明确规则，请按通用工业表面缺陷经验判断）", [], excluded_docs
 
         types = sorted({r["defect_type"] for r in rules})
         lines = [f"- 【{r['defect_type']}】{r['content']}" for r in rules]
         # 对每种类型补充最相关的原文片段
         extras: List[str] = []
-        # 去重 key：文本前 64 字符。既过滤与结构化规则高度重叠的片段，
-        # 也过滤跨 dtype 检索命中的同一原文切片（vector_store 内部
-        # 已用 doc[:32] 去重，这里覆盖跨 query 场景）
+        # 文本前缀跨缺陷类型去重，也减少与结构化规则重叠的片段。
         seen_keys: Set[str] = {r["content"][:64] for r in rules}
-        for dtype in types:
-            for hit in vector_store.query(f"{dtype} 判定标准", top_k=2):
+        matches = InspectionService._retrieve(
+            [f"{dtype} 判定标准" for dtype in types], 2, excluded_docs
+        )
+        for dtype, hits in zip(types, matches):
+            for hit in hits:
                 dedup_key = hit.text[:64]
                 if dedup_key in seen_keys:
                     continue
@@ -291,7 +311,6 @@ class InspectionService:
                     f"- 【{dtype}·补充·{hit.metadata.get('doc_name', '')}"
                     f"{hit.metadata.get('source_location', '')}】{hit.text}"
                 )
-        # 上下文组装：结构化规则主体必保留，RAG 补充按剩余预算顺序填入
         budget = 12000
         context = "检测规则（必须严格遵守）：\n" + "\n".join(lines)
         if extras:
@@ -305,23 +324,35 @@ class InspectionService:
                 remaining -= len(line) + 1
             if kept:
                 context += supplement + "\n".join(kept)
-        return context[:budget], types
+        return context[:budget], types, excluded_docs
 
     @staticmethod
-    def _collect_evidences(defect_type: str) -> List[Dict[str, Any]]:
-        """为缺陷结论检索规则依据（相似度阈值在向量库内已生效）。"""
-        hits = vector_store.query(
-            f"{defect_type} 缺陷 判定标准 阈值", top_k=3
+    def _retrieve(queries: List[str], top_k: int, excluded_docs: List[str]):
+        try:
+            return vector_store.query_many(queries, top_k, excluded_docs=excluded_docs)
+        except ModelCallError:
+            # Embedding 服务不可用时，保留结构化规则与视觉结果。
+            return [[] for _ in queries]
+
+    @staticmethod
+    def _collect_evidences(
+        types: List[str], excluded_docs: List[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        matches = InspectionService._retrieve(
+            [f"{dtype} 缺陷 判定标准 阈值" for dtype in types], 3, excluded_docs
         )
-        return [
-            {
-                "doc_name": h.metadata.get("doc_name", "未知文档"),
-                "source_location": h.metadata.get("source_location", ""),
-                "content": h.text[:500],
-                "similarity": h.similarity,
-            }
-            for h in hits
-        ]
+        return {
+            dtype: [
+                {
+                    "doc_name": hit.metadata.get("doc_name", "未知文档"),
+                    "source_location": hit.metadata.get("source_location", ""),
+                    "content": hit.text[:500],
+                    "similarity": hit.similarity,
+                }
+                for hit in hits
+            ]
+            for dtype, hits in zip(types, matches)
+        }
 
     # 检测引擎展示名（engine 标识 → 人类可读描述）
     _ENGINE_LABELS = {
@@ -330,41 +361,22 @@ class InspectionService:
         "cv": "经典视觉算法（离线兜底）",
     }
 
-    async def _compose_summary(self, defects: List[Dict], engine: str) -> str:
-        """生成结论文本：优先让文本 LLM 组织，失败用模板兜底。"""
+    def _compose_summary(self, defects: List[Dict], engine: str) -> str:
+        """直接汇总检测结果，避免为生成结论额外调用模型。"""
         if not defects:
-            return "未检出缺陷，该产品表面符合当前规则文档的判定标准。"
+            return _NO_DEFECT_SUMMARY
         # 类型聚合统计
         counter: Dict[str, int] = {}
         for d in defects:
             counter[d["defect_type"]] = counter.get(d["defect_type"], 0) + 1
         type_text = "、".join(f"{k}×{v}" for k, v in counter.items())
         engine_label = self._ENGINE_LABELS.get(engine, engine)
-        template = (
-            f"共检出 {len(defects)} 处缺陷：{type_text}。"
-            f"检测引擎：{engine_label}，请结合标注框与规则依据复核。"
+        pending = sum(bool(d.get("review_pending")) for d in defects)
+        pending_text = f"其中 {pending} 处未完成云端审核。" if pending else ""
+        return (
+            f"共标记 {len(defects)} 处缺陷候选：{type_text}。{pending_text}"
+            f"检测引擎：{engine_label}，请结合标注框与相关规则复核。"
         )
-        try:
-            llm = get_text_llm()
-            brief = [
-                f"{d['defect_type']}(置信度{d['confidence']:.2f},"
-                f"位置{d['bbox']})"
-                for d in defects[:10]
-            ]
-            messages = [
-                {
-                    "role": "system",
-                    "content": "你是工业缺陷检测报告助手，用一句话中文总结检测结论。",
-                },
-                {
-                    "role": "user",
-                    "content": f"检测到：{';'.join(brief)}。请给现场质检人员一句话结论。",
-                },
-            ]
-            text = (await llm.chat(messages, temperature=0.3)).strip()
-            return text or template
-        except Exception:  # noqa: BLE001
-            return template
 
     @staticmethod
     def _get_job_row(job_id: str) -> Dict[str, Any]:
@@ -397,6 +409,7 @@ class InspectionService:
             "mask_polygon": polygon,
             "description": defect.get("description", ""),
             "evidences": defect.get("evidences") or [],
+            "review_pending": bool(defect.get("review_pending")),
             "tile_index": int(defect.get("tile_index", -1)),
         }
 
@@ -416,7 +429,8 @@ class InspectionService:
             "progress": row["progress"],
             "stage": row["stage"],
             "has_defect": bool(row["has_defect"]),
-            "summary": row["summary"],
+            "summary": _NO_DEFECT_SUMMARY
+            if row["status"] == "completed" and not row["has_defect"] else row["summary"],
             "defects": defects,
             "error_message": row["error_message"],
             "created_at": row["created_at"],

@@ -152,8 +152,8 @@ export default function HistoryPanel() {
                       {it.width}×{it.height}
                     </td>
                     <td>
-                      <span className={`tag ${it.has_defect ? 'red' : 'green'}`}>
-                        {it.has_defect ? `缺陷 ×${it.defect_count}` : '合格'}
+                      <span className={`tag ${it.has_defect ? 'red' : ''}`}>
+                        {it.has_defect ? `候选 ×${it.defect_count}` : '未检出'}
                       </span>
                     </td>
                     <td

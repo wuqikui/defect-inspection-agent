@@ -10,6 +10,8 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
+from app.core.exceptions import ModelCallError
+
 # 对话消息结构：{"role": "system"/"user"/"assistant", "content": ...}
 Message = Dict[str, Any]
 
@@ -213,8 +215,13 @@ class BaseLLM(ABC):
             f"检测规则依据：\n{rule_context}"
         )
         raw = await self.vision_chat(prompt, image_jpeg_b64, temperature=0.05)
-        data = parse_json_from_text(raw)
-        return data if isinstance(data, list) else []
+        try:
+            data = parse_json_from_text(raw)
+        except (TypeError, ValueError) as exc:
+            raise ModelCallError("视觉模型未返回有效的检测结果。") from exc
+        if not isinstance(data, list):
+            raise ModelCallError("视觉模型未返回缺陷数组。")
+        return data
 
 
 def _normalize_rules(items: List[Any]) -> List[Dict[str, Any]]:

@@ -20,13 +20,8 @@ from typing import List
 from pypdf import PdfReader
 
 from app.core.exceptions import ValidationError
-from app.services.parser.base import BaseParser, ParsedDocument, TextBlock
+from app.services.parser.base import BaseParser, ParsedDocument, TextBlock, is_figure_caption
 
-# 图注编号正则：图1 / 图 1-2 / 图3.4 / Fig.1 / Figure 2-3
-_CAPTION_RE = re.compile(
-    r"^\s*(?:图\s*\d+|图\s*[一二三四五六七八九十]+|Fig(?:ure)?\.?\s*\d+)",
-    re.IGNORECASE,
-)
 # 段落切分：连续换行
 _PARA_SPLIT_RE = re.compile(r"\n{1,}")
 # 合并行内被 PDF 断开的中文/英文行（单个换行通常只是排版折行）
@@ -68,7 +63,7 @@ class PdfParser(BaseParser):
                 text = para.strip()
                 if not text:
                     continue
-                kind = "caption" if self._is_caption(text) else "text"
+                kind = "caption" if is_figure_caption(text) else "text"
                 blocks.append(TextBlock(text=text, location=location, kind=kind))
 
         if not blocks:
@@ -82,8 +77,3 @@ class PdfParser(BaseParser):
             page_count=len(reader.pages),
             image_count=image_count,
         )
-
-    @staticmethod
-    def _is_caption(text: str) -> bool:
-        """判断一个段落是否为图片说明：以图编号开头且整体较短。"""
-        return bool(_CAPTION_RE.match(text)) and len(text) <= 120

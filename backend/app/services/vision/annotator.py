@@ -3,7 +3,7 @@
 检测结果可视化（标注图绘制）
 ==========================
 在原图副本上绘制：
-1. SAM/OpenCV 分割多边形 → 半透明填充 + 轮廓线；
+1. OpenCV 分割多边形 → 半透明填充 + 轮廓线；
 2. 检测边界框 → 按缺陷类型着色的矩形；
 3. 标签 → “类型 置信度%”（中文使用 PIL 绘制，避免 OpenCV 中文乱码）。
 
@@ -16,7 +16,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 # 每种缺陷类型固定配色（RGB），未知类型使用黄色
@@ -64,7 +63,9 @@ def draw_annotations(image: Image.Image, defects: List[Dict]) -> Image.Image:
     :param image: 原始 PIL 图像
     :param defects: 已完成坐标复原与分割的缺陷列表
     """
-    annotated = image.convert("RGB").copy()
+    annotated = image.convert("RGB")
+    if not defects:
+        return annotated
     overlay = Image.new("RGBA", annotated.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(annotated)
     overlay_draw = ImageDraw.Draw(overlay)
@@ -108,15 +109,29 @@ def draw_annotations(image: Image.Image, defects: List[Dict]) -> Image.Image:
 def save_annotated(image: Image.Image, defects: List[Dict],
                    out_path: Path) -> Path:
     """绘制并保存标注 JPEG（大图等比缩小），返回输出路径。"""
-    annotated = draw_annotations(image, defects)
-    longest = max(annotated.size)
+    longest = max(image.size)
     if longest > _MAX_SAVE_SIDE:
         ratio = _MAX_SAVE_SIDE / float(longest)
         new_size = (
-            int(annotated.size[0] * ratio),
-            int(annotated.size[1] * ratio),
+            max(1, int(image.width * ratio)),
+            max(1, int(image.height * ratio)),
         )
-        annotated = annotated.resize(new_size, Image.BILINEAR)
+        sx, sy = new_size[0] / image.width, new_size[1] / image.height
+        scaled = []
+        for defect in defects:
+            x, y, w, h = defect["bbox"]
+            polygon = defect.get("mask_polygon")
+            scaled.append({
+                **defect,
+                "bbox": [int(x * sx), int(y * sy), max(1, round(w * sx)), max(1, round(h * sy))],
+                "mask_polygon": [(round(px * sx), round(py * sy)) for px, py in polygon]
+                if polygon else None,
+            })
+        with image.resize(new_size, Image.BILINEAR) as preview:
+            annotated = draw_annotations(preview, scaled)
+    else:
+        annotated = draw_annotations(image, defects)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    annotated.save(out_path, format="JPEG", quality=82, optimize=True)
+    with annotated:
+        annotated.save(out_path, format="JPEG", quality=82, optimize=True)
     return out_path

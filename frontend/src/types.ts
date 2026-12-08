@@ -80,6 +80,7 @@ export interface DefectResult {
   segmentation_available: boolean
   mask_polygon?: [number, number][] | null
   description: string
+  review_pending?: boolean
   evidences: RuleEvidence[]
   tile_index: number
 }

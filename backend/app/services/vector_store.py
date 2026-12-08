@@ -67,25 +67,25 @@ class VectorStore:
             last = db.query_one(
                 "SELECT value FROM app_meta WHERE key=?", (_META_KEY,)
             )
-            collection = self._client.get_or_create_collection(
-                name=_COLLECTION,
-                metadata={"hnsw:space": "cosine"},  # HNSW + 余弦距离
-            )
+            collection = self._open_collection()
             if last is not None and last["value"] != self._provider:
                 # 语义空间变化：清空旧向量（原始文本仍在 SQLite，可重建）
                 self._client.delete_collection(_COLLECTION)
-                collection = self._client.get_or_create_collection(
-                    name=_COLLECTION,
-                    metadata={"hnsw:space": "cosine"},
-                )
+                collection = self._open_collection()
             self._collection = collection
-            db.execute(
-                """
-                INSERT INTO app_meta(key, value) VALUES(?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (_META_KEY, self._provider),
-            )
+            self._record_provider()
+
+    def _open_collection(self):
+        return self._client.get_or_create_collection(
+            name=_COLLECTION, metadata={"hnsw:space": "cosine"}
+        )
+
+    def _record_provider(self) -> None:
+        db.execute(
+            """INSERT INTO app_meta(key, value) VALUES(?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (_META_KEY, self._provider),
+        )
 
     @staticmethod
     def _prefer_provider() -> str:
@@ -111,17 +111,8 @@ class VectorStore:
                 self._client.delete_collection(_COLLECTION)
             except Exception:  # noqa: BLE001 集合不存在等场景直接忽略
                 pass
-            self._collection = self._client.get_or_create_collection(
-                name=_COLLECTION,
-                metadata={"hnsw:space": "cosine"},
-            )
-            db.execute(
-                """
-                INSERT INTO app_meta(key, value) VALUES(?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (_META_KEY, self._provider),
-            )
+            self._collection = self._open_collection()
+            self._record_provider()
             return True
 
     @property
@@ -193,10 +184,7 @@ class VectorStore:
         """危险操作：清空整个规则向量集合（保留 SQLite 原文）。"""
         with self._lock:
             self._client.delete_collection(_COLLECTION)
-            self._collection = self._client.get_or_create_collection(
-                name=_COLLECTION,
-                metadata={"hnsw:space": "cosine"},
-            )
+            self._collection = self._open_collection()
 
     # ------------------------------------------------------------------
     # 检索
@@ -207,6 +195,15 @@ class VectorStore:
         top_k: Optional[int] = None,
         min_similarity: Optional[float] = None,
     ) -> List[RetrievedChunk]:
+        return self.query_many([text], top_k, min_similarity)[0]
+
+    def query_many(
+        self,
+        texts: List[str],
+        top_k: Optional[int] = None,
+        min_similarity: Optional[float] = None,
+        excluded_docs: Optional[List[str]] = None,
+    ) -> List[List[RetrievedChunk]]:
         """
         语义检索（相似度阈值显式生效）。
 
@@ -216,11 +213,13 @@ class VectorStore:
         3. similarity = 1 - distance，**显式按阈值过滤**；
         4. 同文档同位置的相邻片段做去重，避免 4 条结果全来自同一页。
 
-        :param text: 查询文本（如“气孔缺陷判定”）
+        :param texts: 查询文本列表，结果与输入按顺序对应
         :param top_k: 召回数量，默认取配置 retrieval_top_k
         :param min_similarity: 相似度下限，默认取配置 retrieval_similarity_threshold
         :return: 按相似度降序的命中片段列表
         """
+        if not texts:
+            return []
         top_k = top_k or settings.retrieval_top_k
         min_similarity = (
             settings.retrieval_similarity_threshold
@@ -229,18 +228,27 @@ class VectorStore:
         )
         with self._lock:
             # 多召回一些，供阈值过滤与去重
-            fetch_k = max(top_k * 3, 8)
-            query_emb = self._embedder.embed_query(text)
+            count = self._collection.count()
+            if count == 0:
+                return [[] for _ in texts]
+            fetch_k = min(max(top_k * 3, 8), count)
+            query_emb = self._embedder.embed_documents(texts)
             res = self._collection.query(
-                query_embeddings=[query_emb],
-                n_results=min(fetch_k, max(self._collection.count(), 1)),
+                query_embeddings=query_emb,
+                n_results=fetch_k,
                 include=["documents", "metadatas", "distances"],
+                where={"doc_id": {"$nin": excluded_docs}} if excluded_docs else None,
             )
 
-        documents = (res.get("documents") or [[]])[0]
-        metadatas = (res.get("metadatas") or [[]])[0]
-        distances = (res.get("distances") or [[]])[0]
+        return [
+            self._filter_hits(documents, metadatas, distances, top_k, min_similarity)
+            for documents, metadatas, distances in zip(
+                res["documents"], res["metadatas"], res["distances"]
+            )
+        ]
 
+    @staticmethod
+    def _filter_hits(documents, metadatas, distances, top_k, min_similarity):
         hits: List[RetrievedChunk] = []
         seen_keys = set()
         for doc, meta, dist in zip(documents, metadatas, distances):

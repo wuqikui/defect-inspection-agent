@@ -21,27 +21,14 @@ from app.config import settings
 from app.services import key_store
 from app.services.llm.base import BaseLLM
 from app.services.llm.mock import MockLLM
-from app.services.llm.online import (
-    OpenAICompatibleLLM,
-    make_deepseek,
-    make_qwen,
-    make_zhipu,
-)
-
-# 自动选择的固定优先级
-_PRIORITY = ("zhipu", "qwen", "deepseek")
-_FACTORIES = {
-    "zhipu": make_zhipu,
-    "qwen": make_qwen,
-    "deepseek": make_deepseek,
-}
+from app.services.llm.online import ONLINE_PROVIDERS, make_online
 
 
 @lru_cache(maxsize=None)
 def _build(provider: str) -> BaseLLM:
     """根据名称构造（并缓存）模型实例。"""
-    if provider in _FACTORIES:
-        return _FACTORIES[provider]()
+    if provider in ONLINE_PROVIDERS:
+        return make_online(provider)
     return MockLLM()
 
 
@@ -60,14 +47,12 @@ def resolve_text_provider() -> str:
     pref = key_store.get_preference("text")
     if pref == "mock":
         return "mock"
-    if pref in _FACTORIES and _is_configured(pref):
+    if pref in ONLINE_PROVIDERS and _is_configured(pref):
         return pref
     explicit = settings.llm_provider.strip().lower()
-    if explicit in {"zhipu", "qwen", "deepseek"}:
+    if explicit in ONLINE_PROVIDERS or explicit == "mock":
         return explicit
-    if explicit == "mock":
-        return "mock"
-    for name in _PRIORITY:
+    for name in ONLINE_PROVIDERS:
         if _is_configured(name):
             return name
     return "mock"
@@ -106,13 +91,11 @@ def list_provider_status() -> Dict:
     active_vision = resolve_vision_provider() or ""
     providers: List[Dict] = []
     meta = {
-        "zhipu": ("智谱 GLM", True, settings.zhipu_chat_model),
-        "qwen": ("阿里千问", True, settings.qwen_chat_model),
-        "deepseek": ("DeepSeek", False, settings.deepseek_chat_model),
-        "mock": ("离线规则引擎（兜底）", False, "heuristic"),
+        name: (label, vision, getattr(settings, f"{name}_chat_model"))
+        for name, (label, _, vision) in ONLINE_PROVIDERS.items()
     }
-    for name in ("zhipu", "qwen", "deepseek", "mock"):
-        label, vision, model = meta[name]
+    meta["mock"] = ("离线规则引擎（兜底）", False, "heuristic")
+    for name, (label, vision, model) in meta.items():
         configured = True if name == "mock" else _is_configured(name)
         providers.append(
             {

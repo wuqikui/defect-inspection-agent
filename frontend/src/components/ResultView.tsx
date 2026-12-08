@@ -31,11 +31,11 @@ export default function ResultView({ job }: { job: InspectionJob }) {
 
   return (
     <>
-      <div className={`alert ${job.has_defect ? 'error' : 'success'}`}>
+      <div className={`alert ${job.has_defect ? 'error' : 'info'}`}>
         <strong>
           {job.has_defect
-            ? `检出 ${job.defects.length} 处缺陷，请复核`
-            : '未检出缺陷，符合当前规则标准'}
+            ? `标记 ${job.defects.length} 处缺陷候选，请复核`
+            : '本次检测未检出缺陷'}
         </strong>
         {job.summary && <div style={{ marginTop: 4 }}>{job.summary}</div>}
       </div>
@@ -101,7 +101,7 @@ export default function ResultView({ job }: { job: InspectionJob }) {
 
       {job.defects.length > 0 && (
         <div className="panel">
-          <h2>缺陷明细与规则依据（{job.defects.length}）</h2>
+          <h2>缺陷候选与相关规则（{job.defects.length}）</h2>
           {job.defects.map((d, i) => {
             const open = expanded.has(i)
             const pct = Math.round(d.confidence * 100)
@@ -109,6 +109,7 @@ export default function ResultView({ job }: { job: InspectionJob }) {
               <div key={i} className="defect-item">
                 <div className="defect-head" onClick={() => toggleExpand(i)}>
                   <span className="tag red">#{i + 1} {d.defect_type}</span>
+                  {d.review_pending && <span className="tag">云端审核未完成</span>}
                   <span>
                     置信度 <strong>{pct}%</strong>
                   </span>
@@ -127,11 +128,11 @@ export default function ResultView({ job }: { job: InspectionJob }) {
                       <div className="progress-bar" style={{ width: `${pct}%` }} />
                     </div>
                     <h3 style={{ fontSize: 13.5, margin: '12px 0 6px' }}>
-                      判定依据（RAG 规则片段）
+                      相关规则片段
                     </h3>
                     {d.evidences.length === 0 && (
                       <div className="muted" style={{ fontSize: 12.5 }}>
-                        未检索到高相似度规则片段，可能是规则库中暂无对应描述。
+                        暂无可用的相关规则片段。
                       </div>
                     )}
                     {d.evidences.map((ev, j) => (

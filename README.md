@@ -30,12 +30,12 @@
 Conventional machine-vision inspection requires specialized models retrained for every defect type and production line, making rule updates expensive. This system turns a company's **illustrated inspection-standard documents (PDF/DOCX) into a searchable, reasoning-capable knowledge base**:
 
 - Engineers upload rule documents → the system parses, chunks, embeds, and extracts structured rules;
-- When documents contradict each other, every conflict is presented one-by-one for a human decision, guaranteeing a single operative standard;
-- An industrial image of **any size** is scanned with a local **PatchCore global sentinel** to lock high-risk regions → **YOLO-World-S** zero-shot localization on dynamic tiles → **cloud VLM or offline heuristic judge** against RAG rules → **OpenCV pixel contours** → defects are drawn on the original image with rule-based evidence;
-- Every inspection is stored and retrievable from history, with name-based search and pagination;
+- Detected conflicts are presented for human review. Inspection is blocked while a detected conflict is unresolved.
+- Upload one industrial image (up to 100 MB and 80 million pixels by default). PatchCore looks for anomalous regions, YOLO-World-S localizes candidates, and OpenCV extracts contours. A configured vision model can review candidates against retrieved rules. In offline mode the judge uses visual heuristics.
+- Completed jobs appear in history with image-name and summary search and pagination.
 - **LLM API keys can be configured from the frontend with one click**, taking effect immediately without restarting the backend.
 
-**Key property:** the system runs fully **offline without any API key** (local PatchCore + YOLO-World + heuristic judge), and automatically upgrades to cloud VLM judgment once a key is configured.
+The local pipeline runs **without an API key**. A Zhipu or Qwen vision provider enables cloud review and sends candidate image crops and rule context to that provider. Review the results before releasing a product. The system reports “no defects detected” when it finds no candidates.
 
 ## 2. Features
 
@@ -49,8 +49,8 @@ Conventional machine-vision inspection requires specialized models retrained for
 | Judgment | Cloud VLM (GLM-4V / Qwen VL) audits candidates against RAG rules, filtering false positives and correcting defect types; automatically falls back to **heuristic judge** (contrast significance + sentinel margin dual evidence) when no VLM key is configured |
 | Pixel落地 | OpenCV Otsu + morphological contour extraction, working only inside final defect ROIs, mapped back to original coordinates |
 | API key management | **Frontend one-click save** (SQLite local storage), takes effect immediately; masked display (e.g. `sk-1****abcd`); set as default text / vision model with instant switch-over; automatic fallback when a key is removed |
-| Output | Pass/fail verdict, bounding boxes, translucent masks, confidence, coordinates, rule evidence (similarity / source document / page), narrative summary; **SVG overlay auto-adapts to image size**, annotations always land on true defect positions |
-| History | SQLite persistence; thumbnail list + full result drill-down; **name/summary search + 20-item pagination** |
+| Output | Defect candidates for review, bounding boxes, masks, confidence, coordinates, related rule excerpts, and a detection summary. The SVG overlay scales with the original image. |
+| History | SQLite job persistence; the browser loads the latest 50 completed jobs and offers name/summary search, thumbnails, and 20 items per page |
 | Engineering | Unified exception handling, magic-byte and path-traversal protection, decompression-bomb guard, lazy per-tile memory usage, live progress reporting, CORS, health checks, response timing header |
 
 ## 3. Architecture
@@ -176,7 +176,7 @@ docker compose up -d --build
 
 - All backend data (documents, SQLite, ChromaDB) persists in the `backend-data` volume;
 - Images are based on `python:3.12-slim` and `node:20-alpine / nginx:1.27-alpine` (x86_64 / arm64);
-- Local ONNX models are bundled — containers start with PatchCore + YOLO-World-S ready out of the box.
+- The backend image copies the bundled ONNX weights into `/app/models` for PatchCore and YOLO-World-S.
 
 ## 7. User Guide
 
@@ -184,7 +184,7 @@ docker compose up -d --build
 
 - Only `.pdf` / `.docx` are accepted, with extension whitelist, **magic-byte sniffing**, and size limits enforced server-side;
 - Scanned (image-only) PDFs are rejected with an explicit message;
-- Each conflict card shows both documents' wording and page locations; choosing A/B marks the losing rule `superseded`; CUSTOM adds the user's text as the operative rule.
+- Each conflict card shows both versions and their available source locations. Choosing A/B marks the losing rule `superseded`. CUSTOM supersedes both and adds the user's text. A document containing superseded rules is excluded from raw excerpt retrieval, while its active structured rules remain available.
 
 ### 7.2 Local vision pipeline parameters (backend/.env)
 
@@ -205,11 +205,17 @@ docker compose up -d --build
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `WINDOW_SIZE` | 1024 | Fixed square tile edge |
-| `DET_CONFIDENCE_THRESHOLD` | 0.35 | Minimum defect confidence |
+| `DET_CONFIDENCE_THRESHOLD` | 0.35 | Minimum confidence for the fallback sliding-window detector |
 | `NMS_IOU_THRESHOLD` | 0.30 | IoU threshold for cross-tile NMS |
 | `RETRIEVAL_TOP_K` | 4 | Retrieved rule snippets per query |
 | `RETRIEVAL_SIMILARITY_THRESHOLD` | 0.30 | Hard cosine-similarity floor for RAG |
-| `IMAGE_MAX_PIXELS` | 800000000 | Decompression-bomb pixel guard (0 = unlimited) |
+| `IMAGE_MAX_PIXELS` | 80000000 | Maximum decoded pixels per image (0 = unlimited) |
+| `INSPECTION_WORKERS` / `INSPECTION_PENDING_LIMIT` | 2 / 6 | Active jobs and additional admission slots per backend process. Excess submissions receive HTTP 503. |
+| `VISION_REVIEW_BUDGET_SECONDS` / `VISION_REVIEW_CALL_SECONDS` | 12 / 5 | Cloud vision review time per image and per call, in seconds. |
+| `JUDGE_MAX_CANDIDATES` | 24 | Maximum cloud reviews per image in the local vision pipeline. |
+| `EMBEDDING_TIMEOUT_SECONDS` | 8 | HTTP client timeout for online embedding requests, in seconds. |
+
+The browser polls one progress request at a time. Jobs wait and run within each backend process, and the vision review budget excludes queueing, local inference, and rule retrieval. Job state and outputs are stored in SQLite and on disk. A process failure can interrupt queued or running work.
 
 ### 7.4 Updating ONNX models
 
@@ -248,13 +254,13 @@ Raw image
   │    Inline English defect labels, zero-shot output candidate boxes
   │    Discards degenerate near-full-frame boxes (both sides > 85% of tile)
   │
-  ├─③ Judgment
-  │    · With VLM → crop ROI → send with RAG rules to vision LLM → audit / classify
+  ├─③ Judgment (after same-type IoU-NMS)
+  │    · With VLM → review candidate crops with RAG rules within the time and count limits
+  │    · On timeout, invalid response, or review limit → retain the candidate for human review
   │    · Without VLM → heuristic judge: contrast significance ≥ 50 OR sentinel margin ≥ tiered threshold
-  │    → Confidence filter + same-type IoU-NMS de-duplication
   │
   └─④ OpenCV pixel落地
-       Inside final defect ROI only: Otsu + morphological opening + largest contour
+       Inside final defect ROI only: Otsu + morphological closing + contour selection
        Map back to original coordinates, produce translucent mask
 ```
 
@@ -360,16 +366,16 @@ defect-inspection-agent/
 ## 12. FAQ
 
 **Can I use it without API keys?**
-Yes. Offline mode uses the local PatchCore + YOLO-World + heuristic judge pipeline — ideal for validating the flow and batch-running images. Adding a key substantially improves judgment and generalization.
+Yes. Offline mode uses PatchCore, YOLO-World, and a heuristic judge. The offline judge uses image contrast and anomaly scores. It does not measure physical dimensions or enforce tolerance limits from documents.
 
 **Why does inspection say "N unresolved conflicts remain"?**
 It is a deliberate quality gate. Adjudicate every item in the Conflict Center so the operative standard is contradiction-free.
 
 **Inspection of huge images is slow?**
-Tile count is roughly `ceil(W/1024) × ceil(H/1024)`, and online mode makes one VLM call per tile. Increase `WINDOW_SIZE`, or scale the stateless detector horizontally. The local sentinel+locator scan is CPU ONNX, typically 5–10 s for a 4000×15000 strip image.
+The primary pipeline scans the whole image for anomalies and localizes candidates in selected tiles on large images. Full sliding-window detection is a fallback when the local ONNX pipeline is disabled or unavailable. End-to-end time depends on image dimensions, the number of candidates, CPU, queueing, and online requests.
 
 **What if I switch embedding providers / clear a frontend key?**
-On restart the system detects the incompatible vector space, clears the collection, and rebuilds it from the chunk source text stored in SQLite — no re-upload needed. Background reindex is also triggered when the provider changes at runtime.
+When the embedding provider changes, the app rebuilds the index from chunks stored in SQLite. Related excerpts may be temporarily unavailable during the rebuild.
 
 **What about scanned PDFs?**
 Run OCR first (OCR is intentionally not bundled to preserve zero system-level dependencies), then upload the text-layered PDF/DOCX.

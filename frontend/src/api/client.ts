@@ -108,7 +108,8 @@ export const api = {
       job_id: string
       status: string
     }>,
-  getJob: (id: string) => request<InspectionJob>(`/inspection/jobs/${id}`),
+  getJob: (id: string, signal?: AbortSignal) =>
+    request<InspectionJob>(`/inspection/jobs/${id}`, { signal }),
   history: () => request<HistoryItem[]>('/inspection/history'),
 
   /** ---- 图片资源 URL（直接用于 <img src>） ---- */

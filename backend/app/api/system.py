@@ -43,7 +43,7 @@ async def health():
 
 
 @router.get("/models", summary="模型配置状态")
-async def model_status():
+def model_status():
     status = list_provider_status()
     status["dnn_pipeline_enabled"] = settings.dnn_pipeline_enabled
     status["sentinel_ready"] = get_sentinel() is not None
@@ -54,7 +54,7 @@ async def model_status():
 # ----------------------------------------------------------------------
 # 前端一键配置：API Key 管理
 # ----------------------------------------------------------------------
-def _refresh_runtime() -> bool:
+async def _refresh_runtime() -> bool:
     """
     Key 变更后的运行时热刷新：
     1. 使 LLM 客户端缓存失效（下次调用按新 Key 重建）；
@@ -62,7 +62,7 @@ def _refresh_runtime() -> bool:
        后台自动重建 RAG 向量索引。返回是否发生了提供方切换。
     """
     reload_llm_runtime()
-    switched = vector_store.refresh_provider()
+    switched = await asyncio.to_thread(vector_store.refresh_provider)
     if switched:
         task = asyncio.create_task(document_service.reindex_if_needed())
         task.add_done_callback(
@@ -84,7 +84,7 @@ async def save_provider_key(name: str, body: ApiKeyUpdateRequest):
     if len(api_key) < 8:
         raise ValidationError("API Key 格式不正确（长度不足 8 位）。")
     key_store.set_stored_key(name, api_key)
-    switched = _refresh_runtime()
+    switched = await _refresh_runtime()
     return {
         "saved": name,
         "key_hint": key_store.mask_key(api_key),
@@ -101,7 +101,7 @@ async def save_provider_key(name: str, body: ApiKeyUpdateRequest):
 async def clear_provider_key(name: str):
     _provider_or_404(name)
     key_store.delete_stored_key(name)
-    switched = _refresh_runtime()
+    switched = await _refresh_runtime()
     return {
         "cleared": name,
         "embedding_switched": switched,

@@ -38,6 +38,7 @@ class DefectResult(BaseModel):
         default=None, description="掩膜轮廓点序列 [[x,y],...]，供前端高亮填充"
     )
     description: str = Field(default="", description="缺陷外观描述")
+    review_pending: bool = Field(default=False, description="云端审核未完成，候选需人工复核")
     evidences: List[RuleEvidence] = Field(
         default_factory=list, description="支撑判定的规则依据"
     )

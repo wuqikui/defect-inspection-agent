@@ -58,9 +58,9 @@ def plan_tiles(width: int, height: int,
     if max(width, height) <= window:
         return [Tile(index=0, x=0, y=0, size=window, resized=True)], True
 
-    # 场景二：网格 + 均匀步长
-    nx = max(2, math.ceil(width / window))
-    ny = max(2, math.ceil(height / window))
+    # 场景二：网格 + 均匀步长，短边不足一窗时用一个起点
+    nx = math.ceil(width / window)
+    ny = math.ceil(height / window)
     xs = _axis_positions(width, window, nx)
     ys = _axis_positions(height, window, ny)
 
@@ -79,7 +79,7 @@ def _axis_positions(dim: int, window: int, n: int) -> List[int]:
 
     :param dim: 该轴图像长度
     :param window: 窗长
-    :param n: 窗数量（≥2）
+    :param n: 窗数量（≥1）
     """
     if n == 1:
         return [0]
@@ -100,7 +100,7 @@ def crop_tile(image: Image.Image, tile: Tile) -> Image.Image:
             (tile.size, tile.size), Image.BILINEAR
         )
     box = (tile.x, tile.y, tile.x + tile.size, tile.y + tile.size)
-    return image.convert("RGB").crop(box)
+    return image.crop(box).convert("RGB")
 
 
 def tile_to_jpeg_base64(tile_img: Image.Image) -> str:
@@ -159,7 +159,7 @@ def plan_region_tiles(
     * 大图：只为高危区域开窗 —— 窗边长随区域尺寸自适应
       （clip(区域长边×tile_scale, tile_min_size, tile_max_size)），
       中心对齐区域中心并钳制到图内；区域中心已落在既有窗内的合并跳过；
-      无高危区域 → 返回空窗列表（100% 正常区域直接放行，不再盲扫）。
+      无高危区域 → 返回空窗列表，不再盲扫。
 
     :param regions: [{"bbox":[x,y,w,h], "score":float}]（哨兵输出，按分降序）
     :return: (窗列表, 是否为整图resize单检模式)
@@ -181,10 +181,10 @@ def plan_region_tiles(
         ))
         tx = int(np.clip(cx - side / 2.0, 0, width - side))
         ty = int(np.clip(cy - side / 2.0, 0, height - side))
-        # 合并：区域中心已覆盖于既有窗内（含 20% 余量）则不再开新窗
+        # 只有区域中心处于实际切片内时才合并。
         covered = any(
-            t.x - 0.2 * t.size <= cx <= t.x + t.size * 1.2
-            and t.y - 0.2 * t.size <= cy <= t.y + t.size * 1.2
+            t.x <= cx < t.x + t.size
+            and t.y <= cy < t.y + t.size
             for t in tiles
         )
         if covered:

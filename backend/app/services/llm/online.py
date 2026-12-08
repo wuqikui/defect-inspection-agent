@@ -145,43 +145,23 @@ class OpenAICompatibleLLM(BaseLLM):
         )
 
 
-# =====================================================================
-# 三家厂商的快捷构造函数（endpoint / 默认模型集中在此维护）
-# =====================================================================
-def make_zhipu() -> OpenAICompatibleLLM:
-    """智谱 GLM：文本 glm-4-flash，视觉 glm-4v-flash。"""
+# 登记顺序也是文本模型自动选择的优先级。
+ONLINE_PROVIDERS = {
+    "zhipu": ("智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", True),
+    "qwen": ("阿里千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", True),
+    "deepseek": ("DeepSeek", "https://api.deepseek.com/v1", False),
+}
+
+
+def make_online(provider: str) -> OpenAICompatibleLLM:
+    label, base_url, has_vision = ONLINE_PROVIDERS[provider]
+    vision_model = getattr(settings, f"{provider}_vision_model") if has_vision else ""
     return OpenAICompatibleLLM(
-        name="zhipu",
-        label="智谱 GLM",
-        base_url="https://open.bigmodel.cn/api/paas/v4",
-        api_key=key_store.resolve_api_key("zhipu"),
-        chat_model=settings.zhipu_chat_model,
-        vision_model=settings.zhipu_vision_model,
-        supports_vision=bool(settings.zhipu_vision_model),
-    )
-
-
-def make_qwen() -> OpenAICompatibleLLM:
-    """阿里千问：文本 qwen-plus，视觉 qwen-vl-max。"""
-    return OpenAICompatibleLLM(
-        name="qwen",
-        label="阿里千问",
-        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        api_key=key_store.resolve_api_key("qwen"),
-        chat_model=settings.qwen_chat_model,
-        vision_model=settings.qwen_vision_model,
-        supports_vision=bool(settings.qwen_vision_model),
-    )
-
-
-def make_deepseek() -> OpenAICompatibleLLM:
-    """DeepSeek：仅文本（deepseek-chat），无视觉能力。"""
-    return OpenAICompatibleLLM(
-        name="deepseek",
-        label="DeepSeek",
-        base_url="https://api.deepseek.com/v1",
-        api_key=key_store.resolve_api_key("deepseek"),
-        chat_model=settings.deepseek_chat_model,
-        vision_model="",
-        supports_vision=False,
+        name=provider,
+        label=label,
+        base_url=base_url,
+        api_key=key_store.resolve_api_key(provider),
+        chat_model=getattr(settings, f"{provider}_chat_model"),
+        vision_model=vision_model,
+        supports_vision=bool(vision_model),
     )

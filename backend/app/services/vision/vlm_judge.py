@@ -14,8 +14,8 @@ VLM 裁判：候选缺陷合规性审核（管线第三级"脑"）
 """
 from __future__ import annotations
 
-import base64
-import io
+import asyncio
+import math
 from typing import Any, Dict, List, Optional
 
 import cv2
@@ -24,12 +24,7 @@ from PIL import Image
 
 from app.config import settings
 from app.services.llm.base import BaseLLM, parse_json_from_text
-
-_JUDGE_SYSTEM = (
-    "你是严谨的工业表面缺陷质检专家。只依据给定的检测规则判定，"
-    "不臆造规则中不存在的结论。"
-)
-
+from app.services.vision.sliding_window import tile_to_jpeg_base64
 
 async def judge_candidates(
     llm: BaseLLM,
@@ -47,20 +42,33 @@ async def judge_candidates(
     """
     width, height = image.size
     kept: List[Dict[str, Any]] = []
-    for cand in candidates[: settings.judge_max_candidates]:
-        crop_b64 = _crop_to_jpeg_b64(image, cand["bbox"], width, height)
-        verdict = await _judge_one(
-            llm, crop_b64, cand, rule_context, known_defect_types
-        )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.vision_review_budget_seconds
+    for index, cand in enumerate(candidates):
+        verdict = None
+        remaining = deadline - loop.time()
+        if index < settings.judge_max_candidates and remaining > 0:
+            crop_b64 = await asyncio.to_thread(
+                _crop_to_jpeg_b64, image, cand["bbox"], width, height
+            )
+            try:
+                verdict = await asyncio.wait_for(
+                    _judge_one(llm, crop_b64, cand, rule_context, known_defect_types),
+                    timeout=min(deadline - loop.time(), settings.vision_review_call_seconds),
+                )
+            except asyncio.TimeoutError:
+                pass
         if verdict is None:
-            # 模型输出无法解析：保守保留定位器结果
+            cand["review_pending"] = True
             kept.append(cand)
             continue
-        if verdict.get("is_defect"):
+        if verdict["is_defect"]:
             cand["defect_type"] = str(verdict.get("defect_type") or cand["defect_type"])[:20]
             try:
                 vconf = float(verdict.get("confidence", cand["confidence"]))
             except (TypeError, ValueError):
+                vconf = cand["confidence"]
+            if not math.isfinite(vconf):
                 vconf = cand["confidence"]
             # 定位置信度与判定置信度加权融合，防止单方虚高
             cand["confidence"] = round(
@@ -100,7 +108,9 @@ async def _judge_one(
         data = parse_json_from_text(raw)
     except Exception:  # noqa: BLE001  网络/限流/解析失败：交由上层保守处理
         return None
-    return data if isinstance(data, dict) else None
+    if isinstance(data, dict) and isinstance(data.get("is_defect"), bool):
+        return data
+    return None
 
 
 def heuristic_filter(
@@ -175,7 +185,7 @@ def _crop_to_jpeg_b64(
     )
     x0, y0 = max(0, x - margin), max(0, y - margin)
     x1, y1 = min(width, x + w + margin), min(height, y + h + margin)
-    crop = image.convert("RGB").crop((x0, y0, x1, y1))
+    crop = image.crop((x0, y0, x1, y1)).convert("RGB")
     # 长边超过限制时缩放，控制请求体大小
     long_side = max(crop.size)
     limit = settings.judge_crop_max_side
@@ -185,6 +195,4 @@ def _crop_to_jpeg_b64(
             (max(1, int(crop.size[0] * s)), max(1, int(crop.size[1] * s))),
             Image.BILINEAR,
         )
-    buf = io.BytesIO()
-    crop.save(buf, format="JPEG", quality=settings.tile_jpeg_quality)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    return tile_to_jpeg_base64(crop)

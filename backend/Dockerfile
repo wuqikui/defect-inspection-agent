@@ -23,6 +23,7 @@ RUN pip install -r requirements.txt
 
 # 再拷贝业务代码
 COPY app ./app
+COPY models ./models
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

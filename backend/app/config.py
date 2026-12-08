@@ -40,9 +40,8 @@ class Settings(BaseSettings):
     # ---------- 图片上传限制 ----------
     max_image_size_mb: int = 100            # 单张工业图像大小上限（MB）
     allowed_image_exts: str = ".jpg,.jpeg,.png,.bmp,.tif,.tiff,.webp"
-    # Pillow 解压像素安全阀：工业大图可能远超默认 1.7 亿像素，这里放宽
-    # 设为 0 表示不限制（生产环境可按设备内存调低）
-    image_max_pixels: int = 800_000_000
+    # 设为 0 表示不限制。调高时需按并发解码的内存开销评估。
+    image_max_pixels: int = Field(default=80_000_000, ge=0)
 
     # ---------- 滑窗检测参数 ----------
     window_size: int = 1024                 # 固定方形滑窗边长（像素）
@@ -77,6 +76,8 @@ class Settings(BaseSettings):
     tile_scale: float = 3.0                 # 窗边长 = 高危区域长边 × 该系数
     tile_max_count: int = 12                # 单图动态切片数量上限
     judge_max_candidates: int = 24          # VLM 裁决候选上限（控 API 成本）
+    vision_review_budget_seconds: float = Field(default=12, gt=0)
+    vision_review_call_seconds: float = Field(default=5, gt=0)
     judge_crop_margin_scale: float = 1.5    # 裁剪外扩系数（相对框长边）
     judge_crop_margin_px: int = 64          # 裁剪外扩最小像素
     judge_crop_max_side: int = 1024         # 裁剪图长边上限
@@ -116,8 +117,11 @@ class Settings(BaseSettings):
     deepseek_chat_model: str = "deepseek-chat"
     llm_timeout_seconds: int = 60           # LLM 请求超时
     llm_max_retries: int = 2                # 失败重试次数
+    embedding_timeout_seconds: float = Field(default=8, gt=0)
 
     # ---------- 任务进度 ----------
+    inspection_workers: int = Field(default=2, ge=1)
+    inspection_pending_limit: int = Field(default=6, ge=0)
     job_result_ttl_hours: int = 24 * 7      # 检测任务临时状态保留时长
 
     model_config = SettingsConfigDict(

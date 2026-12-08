@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from abc import ABC, abstractmethod
 from typing import List, Sequence
@@ -51,38 +50,36 @@ class EmbeddingClient(ABC):
         return self.embed_documents([text])[0]
 
 
-# =====================================================================
-# 智谱 GLM embedding-3
-# =====================================================================
-class ZhipuEmbedding(EmbeddingClient):
-    """智谱开放平台 Embedding：POST /api/paas/v4/embeddings。"""
+class _OnlineEmbedding(EmbeddingClient):
+    """两家兼容 API 共用请求、分批与排序；各自补充请求参数。"""
 
-    name = "zhipu"
-    _URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
+    _URL: str
+    _label: str
 
     def __init__(self, api_key: str, model: str, dim: int = EMBED_DIM):
         self._api_key = api_key
         self._model = model
         self._dim = dim
-        self._client = httpx.Client(timeout=settings.llm_timeout_seconds)
+        self._client = httpx.Client(timeout=settings.embedding_timeout_seconds)
+
+    @abstractmethod
+    def _payload_options(self) -> dict:
+        raise NotImplementedError
 
     def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
         results: List[List[float]] = []
+        options = self._payload_options()
         for start in range(0, len(texts), _BATCH_SIZE):
             batch = list(texts[start : start + _BATCH_SIZE])
-            payload = {"model": self._model, "input": batch}
-            # embedding-3 支持自定义维度；老模型忽略该参数也不会报错（按模型而定）
-            if self._model.startswith("embedding-3"):
-                payload["dimensions"] = self._dim
             try:
                 resp = self._client.post(
                     self._URL,
-                    json=payload,
+                    json={"model": self._model, "input": batch, **options},
                     headers={"Authorization": f"Bearer {self._api_key}"},
                 )
                 resp.raise_for_status()
             except httpx.HTTPError as exc:
-                raise ModelCallError(f"智谱 Embedding 调用失败：{exc}") from exc
+                raise ModelCallError(f"{self._label} Embedding 调用失败：{exc}") from exc
             data = resp.json()["data"]
             # API 返回顺序与输入一致，按 index 排序以防万一
             data.sort(key=lambda d: d["index"])
@@ -90,48 +87,23 @@ class ZhipuEmbedding(EmbeddingClient):
         return results
 
 
-# =====================================================================
-# 阿里千问 text-embedding-v3（DashScope OpenAI 兼容模式）
-# =====================================================================
-class QwenEmbedding(EmbeddingClient):
-    """千问 Embedding：DashScope compatible-mode /v1/embeddings。"""
+class ZhipuEmbedding(_OnlineEmbedding):
+    name = "zhipu"
+    _label = "智谱"
+    _URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 
+    def _payload_options(self) -> dict:
+        # 智谱旧模型的请求不带 dimensions。
+        return {"dimensions": self._dim} if self._model.startswith("embedding-3") else {}
+
+
+class QwenEmbedding(_OnlineEmbedding):
     name = "qwen"
-    _URL = (
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
-    )
+    _label = "千问"
+    _URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
 
-    def __init__(self, api_key: str, model: str, dim: int = EMBED_DIM):
-        self._api_key = api_key
-        self._model = model
-        self._dim = dim
-        self._client = httpx.Client(timeout=settings.llm_timeout_seconds)
-
-    def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
-        results: List[List[float]] = []
-        for start in range(0, len(texts), _BATCH_SIZE):
-            batch = list(texts[start : start + _BATCH_SIZE])
-            # DashScope OpenAI 兼容模式：input 为字符串数组，
-            # dimensions 为顶层参数
-            payload = {
-                "model": self._model,
-                "input": batch,
-                "dimensions": self._dim,
-                "encoding_format": "float",
-            }
-            try:
-                resp = self._client.post(
-                    self._URL,
-                    json=payload,
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                )
-                resp.raise_for_status()
-            except httpx.HTTPError as exc:
-                raise ModelCallError(f"千问 Embedding 调用失败：{exc}") from exc
-            data = resp.json()["data"]
-            data.sort(key=lambda d: d["index"])
-            results.extend([d["embedding"] for d in data])
-        return results
+    def _payload_options(self) -> dict:
+        return {"dimensions": self._dim, "encoding_format": "float"}
 
 
 # =====================================================================
@@ -198,16 +170,6 @@ class LocalHashingEmbedding(EmbeddingClient):
 # =====================================================================
 # 工厂
 # =====================================================================
-def available_embedding_providers() -> List[str]:
-    """按固定优先级返回“已配置可用”的在线提供方（Key：前端保存 > .env）。"""
-    available = []
-    if key_store.resolve_api_key("zhipu"):
-        available.append("zhipu")
-    if key_store.resolve_api_key("qwen"):
-        available.append("qwen")
-    return available
-
-
 def get_embedding_client(prefer: str = "") -> EmbeddingClient:
     """
     按优先级构造 Embedding 客户端：
@@ -220,16 +182,8 @@ def get_embedding_client(prefer: str = "") -> EmbeddingClient:
 
     if prefer == "local":
         return LocalHashingEmbedding()
-    if prefer == "zhipu" and zhipu_key:
-        return ZhipuEmbedding(zhipu_key, settings.zhipu_embedding_model)
-    if prefer == "qwen" and qwen_key:
+    if qwen_key and (prefer == "qwen" or not zhipu_key):
         return QwenEmbedding(qwen_key, settings.qwen_embedding_model)
-
-    # 自动选择：跟随配置好的 Key
     if zhipu_key:
         return ZhipuEmbedding(zhipu_key, settings.zhipu_embedding_model)
-    if qwen_key:
-        return QwenEmbedding(qwen_key, settings.qwen_embedding_model)
-
-    # 无任何 Key：离线模式，系统仍可完整跑通
     return LocalHashingEmbedding()

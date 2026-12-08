@@ -10,53 +10,56 @@ interface Props {
 
 export default function InspectionPanel({ onConflictSolved }: Props) {
   const [job, setJob] = useState<InspectionJob | null>(null)
+  const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
-  const timerRef = useRef<number | null>(null)
-
-  /** 停止轮询 */
-  const stopPolling = useCallback(() => {
-    if (timerRef.current) {
-      window.clearInterval(timerRef.current)
-      timerRef.current = null
-    }
-  }, [])
-
-  useEffect(() => stopPolling, [stopPolling])
-
-  /** 启动轮询：1.5s 拉取一次任务状态，直到 completed/failed */
-  const startPolling = useCallback(
-    (jobId: string) => {
-      stopPolling()
-      const tick = async () => {
-        try {
-          const j = await api.getJob(jobId)
-          setJob(j)
-          if (j.status !== 'processing') {
-            stopPolling()
-            onConflictSolved()
-          }
-        } catch {
-          /* 单次轮询失败不中断，下次再试 */
+  useEffect(() => {
+    if (!activeJobId) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: number | undefined
+    let delay = 1500
+    const tick = async () => {
+      try {
+        const next = await api.getJob(activeJobId, signal)
+        if (signal.aborted) return
+        setJob(next)
+        delay = 1500
+        if (next.status !== 'processing') {
+          setActiveJobId(null)
+          void onConflictSolved()
+          return
         }
+      } catch (e) {
+        if (signal.aborted) return
+        if (e instanceof ApiError && e.status === 404) {
+          setError(e.message)
+          setActiveJobId(null)
+          return
+        }
+        delay = Math.min(delay * 2, 6000)
       }
-      timerRef.current = window.setInterval(tick, 1500)
-      tick()
-    },
-    [stopPolling, onConflictSolved],
-  )
+      timer = window.setTimeout(tick, delay)
+    }
+    void tick()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [activeJobId, onConflictSolved])
 
   const upload = useCallback(
     async (file: File) => {
+      if (uploading || activeJobId) return
       setUploading(true)
       setError('')
       setJob(null)
       try {
         // 限制前端预校验，减少无效上传
         const created = await api.startDetection(file)
-        startPolling(created.job_id)
+        setActiveJobId(created.job_id)
       } catch (e) {
         if (e instanceof ApiError) {
           setError(e.message)
@@ -68,19 +71,18 @@ export default function InspectionPanel({ onConflictSolved }: Props) {
         if (inputRef.current) inputRef.current.value = ''
       }
     },
-    [startPolling],
+    [activeJobId, uploading],
   )
 
-  const processing = job?.status === 'processing'
+  const processing = activeJobId !== null
 
   return (
     <>
       <section className="panel">
         <h2>工业图片缺陷检测</h2>
         <p className="desc">
-          单次上传一张任意尺寸的工业产品图片（JPG/PNG/BMP/TIFF/WEBP，≤100MB）。
-          系统使用固定方形滑窗（默认 1024px）扫描全图：小图整图缩放一次检测，
-          大图自动计算步长不重不漏覆盖，检测框精确复原到原图坐标。
+          单次上传一张工业产品图片（JPG/PNG/BMP/TIFF/WEBP，≤100MB）。
+          检测结果将标注在原图上，供质检人员复核。
         </p>
 
         {error && <div className="alert error">{error}</div>}
@@ -104,7 +106,6 @@ export default function InspectionPanel({ onConflictSolved }: Props) {
           <div className="big">
             {processing ? '检测进行中…' : '点击选择 或 拖拽待测图片到此处'}
           </div>
-          <div>单张图片 · 支持超大尺寸 · JPG / PNG / BMP / TIFF / WEBP</div>
           <input
             ref={inputRef}
             type="file"

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 
 from app.config import settings
 from app.core.exceptions import NotFoundError
@@ -21,13 +22,26 @@ from app.schemas.inspection import (
     JobCreatedResponse,
     JobOut,
 )
-from app.services.conflict_service import conflict_service
 from app.services.inspection_service import inspection_service
 
 router = APIRouter(prefix="/inspection", tags=["缺陷检测"])
 
 
-@router.post(
+class UploadAdmissionRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def admitted(request):
+            async with inspection_service.admit_upload():
+                return await handle(request)
+
+        return admitted
+
+
+uploads = APIRouter(route_class=UploadAdmissionRoute)
+
+
+@uploads.post(
     "/detect",
     response_model=JobCreatedResponse,
     summary="上传图片并启动检测",
@@ -36,18 +50,17 @@ async def detect(file: UploadFile = File(...)):
     """
     接收单张任意尺寸工业图片；若存在未解决的规则冲突会被服务端拒绝（409）。
     """
-    # 冲突门禁：创建任务前立即拒绝，前端可收到明确的 409 提示
-    conflict_service.ensure_no_pending()
-    content = await file.read()
-    job_id = inspection_service.create_job(
-        filename=file.filename or "unnamed.jpg", content=content
+    job_id = await inspection_service.submit(
+        filename=file.filename or "unnamed.jpg", source=file.file
     )
-    inspection_service.start_job(job_id)
     return {"job_id": job_id, "status": "processing"}
 
 
+router.include_router(uploads)
+
+
 @router.get("/jobs/{job_id}", response_model=JobOut, summary="任务进度/结果")
-async def get_job(job_id: str):
+def get_job(job_id: str):
     """前端以 1~2s 间隔轮询，status=completed/failed 时停止。"""
     return inspection_service.get_job(job_id)
 
@@ -57,14 +70,13 @@ async def get_job(job_id: str):
     response_model=list[HistoryListItem],
     summary="检测历史",
 )
-async def history(limit: int = 50):
+def history(limit: int = 50):
     return inspection_service.list_history(limit=limit)
 
 
 @router.get("/image/{job_id}", summary="原始图片")
-async def get_original_image(job_id: str):
+def get_original_image(job_id: str):
     """按任务 id 返回原始待测图（FileResponse 自动处理缓存头）。"""
-    job = inspection_service.get_job(job_id)
     # job 中的 stored_image 不直接暴露，反查数据库行获取安全文件名
     row = inspection_service._get_job_row(job_id)  # noqa: SLF001
     path = safe_join(settings.result_dir, row["stored_image"])
@@ -74,7 +86,7 @@ async def get_original_image(job_id: str):
 
 
 @router.get("/results/{name}", summary="标注结果图")
-async def get_result_image(name: str):
+def get_result_image(name: str):
     """按安全文件名返回标注图（safe_join 防止路径穿越）。"""
     path = safe_join(settings.result_dir, name)
     if not path.exists():

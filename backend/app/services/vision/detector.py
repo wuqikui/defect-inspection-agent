@@ -4,7 +4,7 @@
 ==================================
 主管线（CPU 友好，模型随项目分发于 backend/models/）：
 
-    ① PatchCore 哨兵全图扫描 —— 异常热力图过滤 100% 正常区域，
+    ① PatchCore 哨兵全图扫描 —— 生成异常热力图，
        仅输出高危异常区域（CPU，秒级）
         ↓ 仅在高危区域附近
     ② 智能动态切片 —— 抛弃盲目全图滑窗，按高危区域自适应开窗
@@ -25,7 +25,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional
 
 import numpy as np
 from PIL import Image
@@ -35,7 +35,7 @@ from app.core.exceptions import ModelCallError
 from app.services.llm import get_vision_llm
 from app.services.vision.nms import non_max_suppression
 from app.services.vision.patchcore_sentinel import get_sentinel
-from app.services.vision.segmenter import get_segmenter
+from app.services.vision.segmenter import segment_roi
 from app.services.vision.sliding_window import (
     Tile,
     crop_tile,
@@ -75,8 +75,10 @@ class DefectDetector:
             if progress is not None:
                 await progress(p, stage)
 
-        sentinel = get_sentinel() if settings.dnn_pipeline_enabled else None
-        yolo = get_yolo_world() if settings.dnn_pipeline_enabled else None
+        sentinel = yolo = None
+        if settings.dnn_pipeline_enabled:
+            sentinel = await asyncio.to_thread(get_sentinel)
+            yolo = await asyncio.to_thread(get_yolo_world)
         if sentinel is not None and yolo is not None:
             try:
                 return await self._detect_dnn(
@@ -113,7 +115,7 @@ class DefectDetector:
         # ① 哨兵全图异常扫描
         await report(3, "PatchCore 哨兵全图异常扫描…")
         image_rgb = await asyncio.to_thread(
-            lambda: np.asarray(image.convert("RGB"), dtype=np.uint8)
+            lambda: np.asarray(image if image.mode == "RGB" else image.convert("RGB"), dtype=np.uint8)
         )
         result = await asyncio.to_thread(sentinel.scan, image_rgb)
         regions = result.regions
@@ -127,7 +129,7 @@ class DefectDetector:
         # ② 智能动态切片（无高危区域 → 大图直接放行）
         tiles, resized = plan_region_tiles(regions, width, height)
         if not tiles:
-            await report(98, "未发现高危异常区域，判定合格")
+            await report(98, "未发现高危异常区域")
             return {
                 "defects": [],
                 "tile_count": 0,
@@ -147,17 +149,7 @@ class DefectDetector:
             tile_img = await asyncio.to_thread(crop_tile, image, tile)
             tile_np = np.asarray(tile_img, dtype=np.uint8)
             dets = await asyncio.to_thread(yolo.detect_tile, tile_np)
-            for d in dets:
-                x, y, w, h = restore_bbox(d["bbox"], tile, width, height)
-                raw_detections.append(
-                    {
-                        "defect_type": d["defect_type"],
-                        "confidence": d["confidence"],
-                        "bbox": [x, y, w, h],
-                        "description": d.get("description", ""),
-                        "tile_index": tile.index,
-                    }
-                )
+            raw_detections.extend(self._restore_detections(dets, tile, width, height))
             done = tile.index + 1
             await report(
                 10 + int(40 * done / total),
@@ -192,8 +184,8 @@ class DefectDetector:
                 await report(
                     60, f"启发式裁判过滤 {len(candidates)} 处候选…"
                 )
-                candidates = heuristic_filter(
-                    image_rgb,
+                candidates = await asyncio.to_thread(
+                    heuristic_filter, image_rgb,
                     candidates,
                     dist_median=stats.get("dist_median"),
                     region_count=len(regions),
@@ -201,16 +193,7 @@ class DefectDetector:
 
         # ⑤ 轻量局部 OpenCV 轮廓抠图（bbox ROI 内）
         await report(90, "缺陷部位像素级轮廓提取…")
-        segmenter, _ = get_segmenter()
-        for defect in candidates:
-            seg = await asyncio.to_thread(
-                self._safe_segment, segmenter, image_rgb,
-                tuple(defect["bbox"]),
-            )
-            defect["segmentation_available"] = seg is not None
-            defect["mask_polygon"] = seg
-            defect.setdefault("description", "")
-            defect.setdefault("tile_index", -1)
+        await self._segment_detections(candidates, image_rgb)
 
         await report(98, "检测完成，整理结果…")
         return {
@@ -241,29 +224,32 @@ class DefectDetector:
         await report(5, f"共规划 {total} 个检测窗，开始检测…")
 
         vision_llm = get_vision_llm()
-        engine = "vlm" if vision_llm is not None else "cv"
+        use_cv = vision_llm is None
         raw_detections: List[Dict] = []
-        vlm_failed = False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + settings.vision_review_budget_seconds
 
         for tile in tiles:
             tile_img = await asyncio.to_thread(crop_tile, image, tile)
 
-            # ---- 逐窗检测：视觉模型；首窗失败则整单降级为 CV ----
-            if engine == "vlm" and not vlm_failed:
+            if not use_cv:
                 try:
-                    dets = await detect_tile_vlm(
-                        vision_llm, tile_img, tile, width, height,
-                        rule_context, known_defect_types,
+                    dets = await asyncio.wait_for(
+                        detect_tile_vlm(
+                            vision_llm, tile_img, tile, width, height,
+                            rule_context, known_defect_types,
+                        ),
+                        timeout=min(deadline - loop.time(), settings.vision_review_call_seconds),
                     )
-                except ModelCallError:
-                    # 鉴权/限流/网络等问题：后续窗不再请求模型，全部走 CV
-                    vlm_failed = True
-                    engine = "cv"
-                    dets = await asyncio.to_thread(detect_tile_cv, tile_img)
-                    dets = self._restore_cv(dets, tile, width, height)
-            else:
+                except (ModelCallError, asyncio.TimeoutError):
+                    # 从失败的窗口起，剩余窗口使用 CV。
+                    use_cv = True
+            if use_cv:
                 dets = await asyncio.to_thread(detect_tile_cv, tile_img)
-                dets = self._restore_cv(dets, tile, width, height)
+                dets = self._restore_detections(dets, tile, width, height)
+                if vision_llm is not None:
+                    for defect in dets:
+                        defect["review_pending"] = True
 
             raw_detections.extend(dets)
             done = tile.index + 1
@@ -271,7 +257,7 @@ class DefectDetector:
             await report(
                 percent,
                 f"第 {done}/{total} 个检测窗"
-                f"{('（已切换经典CV兜底）' if engine == 'cv' else '')}",
+                f"{'（已切换经典CV兜底）' if use_cv else ''}",
             )
 
         # ---- 置信度过滤（CV 路径再保险过滤一次） ----
@@ -288,28 +274,18 @@ class DefectDetector:
             same_type_only=True,
         )
 
-        # ---- 逐缺陷精确分割（SAM 已弃用，恒为 OpenCV ROI 轮廓） ----
         await report(92, "缺陷部位精确分割…")
-        segmenter, _ = get_segmenter()
         image_rgb = await asyncio.to_thread(
             lambda: np.asarray(image.convert("RGB"), dtype=np.uint8)
         )
-        for defect in merged:
-            seg = await asyncio.to_thread(
-                self._safe_segment, segmenter, image_rgb,
-                tuple(defect["bbox"]),
-            )
-            defect["segmentation_available"] = seg is not None
-            defect["mask_polygon"] = seg
-            defect.setdefault("description", "")
-            defect.setdefault("tile_index", -1)
+        await self._segment_detections(merged, image_rgb)
 
         await report(98, "检测完成，整理结果…")
         return {
             "defects": merged,
             "tile_count": total,
             "resized": resized,
-            "engine": engine,
+            "engine": "cv" if use_cv else "vlm",
             "segmenter": "opencv",
         }
 
@@ -363,9 +339,10 @@ class DefectDetector:
         return out
 
     @staticmethod
-    def _restore_cv(dets: List[Dict], tile: Tile,
-                    width: int, height: int) -> List[Dict]:
-        """CV 检测器输出的是切片坐标，这里统一复原为原图坐标。"""
+    def _restore_detections(
+        dets: List[Dict], tile: Tile, width: int, height: int
+    ) -> List[Dict]:
+        """把 YOLO 和 CV 的切片坐标还原为原图坐标。"""
         out = []
         for d in dets:
             x, y, w, h = restore_bbox(d["bbox"], tile, width, height)
@@ -381,13 +358,17 @@ class DefectDetector:
         return out
 
     @staticmethod
-    def _safe_segment(segmenter, image_rgb: np.ndarray,
-                      bbox: Tuple[int, int, int, int]):
+    async def _segment_detections(defects: List[Dict], image_rgb: np.ndarray) -> None:
         """分割异常不影响整体结果产出。"""
-        try:
-            return segmenter.segment(image_rgb, bbox)
-        except Exception:  # noqa: BLE001
-            return None
+        for defect in defects:
+            try:
+                polygon = await asyncio.to_thread(segment_roi, image_rgb, tuple(defect["bbox"]))
+            except Exception:  # noqa: BLE001
+                polygon = None
+            defect["segmentation_available"] = polygon is not None
+            defect["mask_polygon"] = polygon
+            defect.setdefault("description", "")
+            defect.setdefault("tile_index", -1)
 
 
 # 全局单例

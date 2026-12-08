@@ -201,6 +201,15 @@ export default function ModelStatusPanel() {
                         </button>
                         <button
                           className="btn sm"
+                          title={
+                            !p.supports_vision
+                              ? '该提供方不支持图像理解能力，无法设为视觉裁决模型'
+                              : !p.configured
+                                ? '请先保存 API Key'
+                                : p.selected_vision
+                                  ? '已是当前视觉模型'
+                                  : '设为视觉裁决模型'
+                          }
                           disabled={
                             !p.configured ||
                             !p.supports_vision ||

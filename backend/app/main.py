@@ -30,6 +30,7 @@ from app.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.db.database import db
 from app.services.document_service import document_service
+from app.services.inspection_service import inspection_service
 from app.services.vector_store import vector_store
 
 
@@ -47,9 +48,11 @@ async def lifespan(app: FastAPI):
         print(f"[startup] 向量库已重建，共写入 {reindexed} 个片段")
     print(f"[startup] {settings.app_name} v{__version__} 就绪")
     print(f"[startup] embedding provider = {vector_store.provider}")
-    yield
-    # ---------- 关闭 ----------
-    db.close()
+    try:
+        yield
+    finally:
+        await inspection_service.drain()
+        db.close()
 
 
 app = FastAPI(
